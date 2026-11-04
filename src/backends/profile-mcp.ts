@@ -96,14 +96,15 @@ export function resolveMcpServers(
  *
  * Interface 0.40 retyped `args`/`env`/`headers` from `string` to `AgentProfileConfigValue` — public
  * bytes (`{kind:'public', value}`) or an opaque `{kind:'secret-ref', key}` a private executor
- * resolves. cli-bridge is not that executor: every one of these values ends up in an on-disk MCP
- * config the harness reads (`writeMcpConfigFile`, `materializeMcpServersForPi`,
- * `materializeMcpServersForOpencode`, …), and cli-bridge has no `AgentProfileSecretProvider` to
- * resolve a reference with. So a reference is REFUSED here rather than resolved or rendered:
- * writing the reference object is nonsense to the harness, and writing a placeholder turns an auth
- * failure into what looks like a broken tool. The refusal names the reference KEY, never a value.
+ * resolves. In `env`/`headers` the bridge resolves a reference from its OWN environment, but only
+ * for a key the operator lists in `BRIDGE_MCP_SECRET_KEYS`: the caller names a credential the
+ * operator deployed instead of sending it, so it never enters request, session, run-identity or
+ * trace data. Any other reference is REFUSED rather than rendered: writing the reference object is
+ * nonsense to the harness, and writing a placeholder turns an auth failure into what looks like a
+ * broken tool. The allowlist keeps a caller from pointing a reference at unrelated bridge
+ * credentials (OAuth tokens, the bridge bearer). Errors name the reference KEY, never a value.
  *
- * `args` is refused for a second, stronger reason: those strings become the MCP server's argv,
+ * `args` never resolves a reference: those strings become the MCP server's argv,
  * which is readable by every process on the host (`/proc/<pid>/cmdline`) and lies outside every
  * redaction channel. agent-runtime's `resolveMcpServerLaunch` refuses a secret-ref in argv even
  * when it DOES hold a provider; a secret belongs in `env`, never in a command line.
@@ -113,18 +114,35 @@ export function resolveMcpServers(
  * carry those where the type now says `{kind:'public'}`, and rejecting them would break every
  * caller mid-migration for no safety gain.
  */
-function publicMcpConfigString(value: unknown, where: string): string {
+function publicMcpConfigString(value: unknown, where: string, resolveSecretRef = false): string {
   if (typeof value === 'string') return value
   if (typeof value === 'number' || typeof value === 'boolean') return String(value)
   if (value && typeof value === 'object') {
     const config = value as AgentProfileConfigValue
     if (config.kind === 'public' && typeof config.value === 'string') return config.value
     if (config.kind === 'secret-ref') {
-      throw new BackendError(
-        `AgentProfile ${where} is a secret-ref (${JSON.stringify(config.key)}) and cli-bridge has ` +
-          'no secret provider — resolve it before the request, or declare a public value',
-        'parse_error',
-      )
+      const key = JSON.stringify(config.key)
+      if (!resolveSecretRef) {
+        throw new BackendError(
+          `AgentProfile ${where} is a secret-ref (${key}); secret references never resolve into argv`,
+          'parse_error',
+        )
+      }
+      if (!bridgeMcpSecretKeys().has(config.key)) {
+        throw new BackendError(
+          `AgentProfile ${where} is a secret-ref (${key}) that BRIDGE_MCP_SECRET_KEYS does not list` +
+            ' — add the key there and set it in the bridge environment, or declare a public value',
+          'parse_error',
+        )
+      }
+      const secret = process.env[config.key]
+      if (!secret) {
+        throw new BackendError(
+          `AgentProfile ${where} is a secret-ref (${key}) whose bridge environment value is not set`,
+          'parse_error',
+        )
+      }
+      return secret
     }
   }
   throw new BackendError(
@@ -133,7 +151,12 @@ function publicMcpConfigString(value: unknown, where: string): string {
   )
 }
 
-/** Every entry of an MCP `env`/`headers` map as public strings. */
+/** Operator allowlist of bridge env names an MCP `env`/`headers` secret-ref may resolve. */
+function bridgeMcpSecretKeys(): Set<string> {
+  return new Set((process.env.BRIDGE_MCP_SECRET_KEYS ?? '').split(',').map((key) => key.trim()).filter(Boolean))
+}
+
+/** Every entry of an MCP `env`/`headers` map as strings; allowlisted secret-refs resolve here. */
 function publicMcpConfigRecord(
   record: Record<string, AgentProfileConfigValue> | undefined,
   where: string,
@@ -142,7 +165,7 @@ function publicMcpConfigRecord(
   if (!record || typeof record !== 'object') return out
   for (const [key, value] of Object.entries(record)) {
     if (value === undefined) continue
-    out[key] = publicMcpConfigString(value, `${where}[${JSON.stringify(key)}]`)
+    out[key] = publicMcpConfigString(value, `${where}[${JSON.stringify(key)}]`, true)
   }
   return out
 }

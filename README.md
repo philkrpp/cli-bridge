@@ -715,12 +715,12 @@ collision).
         "type": "stdio",
         "command": "npx",
         "args": ["-y", "@modelcontextprotocol/server-github"],
-        "env": { "GITHUB_TOKEN": "ghp_xxx" }
+        "env": { "GITHUB_TOKEN": { "kind": "secret-ref", "key": "GITHUB_MCP_TOKEN" } }
       },
       "linear": {
         "type": "http",
         "url": "https://mcp.linear.app/mcp",
-        "headers": { "Authorization": "Bearer lin_xxx" }
+        "headers": { "Authorization": { "kind": "secret-ref", "key": "LINEAR_MCP_AUTHORIZATION" } }
       }
     }
   }
@@ -743,6 +743,16 @@ Per-server fields:
 `agent_profile.mcp` is the sole MCP authority for an exact profile.
 Without a profile, callers may use body/header `mcp.mcpServers`.
 Sending both is refused before the harness starts.
+
+Credentials never travel in the request: a credential-like `env` or `headers` value
+(for example `Authorization: Bearer …`) is refused, because request data reaches session,
+run-identity and trace storage. Name the credential with `{ "kind": "secret-ref", "key": "<ENV_NAME>" }`
+instead. The bridge resolves it from its own environment while writing the per-turn MCP
+config, only for a key listed in `BRIDGE_MCP_SECRET_KEYS` (comma-separated), and only in
+`env`/`headers`, never in `args`. For the example above the operator sets
+`BRIDGE_MCP_SECRET_KEYS=GITHUB_MCP_TOKEN,LINEAR_MCP_AUTHORIZATION` and both variables;
+`LINEAR_MCP_AUTHORIZATION` holds the complete header value, `Bearer lin_…`.
+An unlisted or unset key is refused before the harness starts, naming the key and never a value.
 
 ### Runtime attachments
 
@@ -790,7 +800,7 @@ into the profile when the flag is absent.
 
 | backend    | stdio MCP | http/sse MCP | loader mechanism                                              |
 | ---------- | --------- | ------------ | ------------------------------------------------------------- |
-| claude     | yes       | no (caveat)  | `--mcp-config <tempfile>` (canonical `mcp-config.json` shape) |
+| claude     | yes       | yes          | `--mcp-config <tempfile>` (canonical `mcp-config.json` shape) |
 | codex      | yes       | yes          | Isolated `CODEX_HOME` with per-turn `config.toml`         |
 | kimi       | yes       | no           | project-local `<cwd>/.kimi-code/mcp.json` (restored after the turn) |
 | opencode   | yes       | no           | `OPENCODE_CONFIG=<tempfile>` (opencode's per-config schema)   |
@@ -833,12 +843,9 @@ Legacy sessions without a retained home can continue without MCP on their origin
 Start a new external session with explicitly carried context when that legacy session needs MCP.
 Continuity assumes an unchanged execution mode; moving a native session between host and jail is not verified.
 
-**http/sse caveat**: claude/opencode load HTTP MCP via the
-respective CLI's separate `mcp add --transport http` registry, which
-is per-user persistent state and not safe for cli-bridge to touch on
-every request. HTTP entries you pass to those backends are dropped at
-materialisation. Use codex for stateless remote-MCP passthrough until
-the upstream CLIs expose a per-invocation HTTP MCP loader.
+**http/sse**: claude loads remote entries (`type`, `url`, `headers`) from the same
+per-turn `--mcp-config` file; verified live with Claude Code 2.1.318. The opencode row predates its remote
+materializer and has not been re-verified.
 
 ## Claudish setup
 
