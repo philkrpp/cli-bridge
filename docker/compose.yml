@@ -23,9 +23,9 @@ services:
       - ../.env
     volumes:
       - ./data:/data
-      - ~/.claude:/root/.claude
-      - ~/.codex:/root/.codex
-      - ~/.config/opencode:/root/.config/opencode
+      - ~/.claude:/home/node/.claude
+      - ~/.codex:/home/node/.codex
+      - ~/.config/opencode:/home/node/.config/opencode
     ports:
       # Loopback-only by default. Change to "0.0.0.0:3344:3344" (with a
       # bearer!) if you need remote access, or better, front with a

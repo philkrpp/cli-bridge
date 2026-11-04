@@ -52,17 +52,31 @@ RUN apt-get purge -y --auto-remove make g++
 ENV BRIDGE_HOST=0.0.0.0
 ENV BRIDGE_PORT=3344
 ENV BRIDGE_DATA_DIR=/data
-VOLUME /data
 
+# Run as the image's unprivileged `node` user (uid 1000). Claude Code refuses
+# --dangerously-skip-permissions as root, and an agent with a shell should not
+# hold root in the container anyway. Pre-created dirs give fresh named volumes
+# the right owner; volumes created by an earlier root image need a one-time
+# `chown -R 1000:1000`.
+# shortcut: the kimi harness stays installed under /root and is unusable for
+# this user; move its uv tool dir to a shared prefix when kimi is needed here.
+RUN mkdir -p /data /work /home/node/.claude /home/node/.codex \
+       /home/node/.config/opencode /home/node/.opencode \
+  && chown -R node:node /data /work /home/node
+ENV HOME=/home/node
+# Run tsx directly so startup needs no corepack/pnpm download as this user;
+# node_modules/.bin first keeps the lockfile-pinned codex ahead of the global one.
+ENV PATH=/app/node_modules/.bin:$PATH
+USER node
+
+VOLUME /data
 # OAuth / session state for each CLI, mounted read-write by the host so
 # `claude /login` etc. done on the host propagate into the container and
 # survive recreates.
-VOLUME /root/.claude
-VOLUME /root/.codex
-VOLUME /root/.config/opencode
-VOLUME /root/.opencode
-VOLUME /root/.kimi
-VOLUME /root/.config/kimi
+VOLUME /home/node/.claude
+VOLUME /home/node/.codex
+VOLUME /home/node/.config/opencode
+VOLUME /home/node/.opencode
 
 EXPOSE 3344
-CMD ["pnpm", "start"]
+CMD ["tsx", "src/server.ts"]
