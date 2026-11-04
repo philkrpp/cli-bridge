@@ -31,3 +31,13 @@ entities/
 
 # Agent worktrees are separate checkouts of this repo; never commit them as embedded repos.
 .worktrees/
+
+# impeccable: local-only files
+.impeccable/config.local.json
+.impeccable/hook.cache.json
+.impeccable/mocks/
+.impeccable/review/
+
+# local tool files
+.playwright-mcp/
+.camouleadly-mcp/
