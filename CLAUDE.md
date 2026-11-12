@@ -9,4 +9,4 @@ Preserve the bearer requirement for non-loopback binding and the session identit
 For deployment, read [deploy/README.md](deploy/README.md) and verify the target's actual configuration.
 
 Use Conventional Commits and the configured Git identity, without co-authorship or tool-attribution trailers.
-Push feature branches and use a reviewed PR; do not push directly to `main`.
+Pushing directly to `main` is allowed (user decision 2026-11-12); never force-push.
