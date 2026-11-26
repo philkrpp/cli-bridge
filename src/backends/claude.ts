@@ -204,6 +204,7 @@ export interface ClaudeBackendOptions {
    * a different model backend.
    */
   anthropicBaseUrl?: string | null
+  hostedSafeConnectorTools?: string[]
   /** Subprocess spawner; defaults to the host executor. */
   spawner?: Spawner
 }
@@ -213,6 +214,7 @@ export class ClaudeBackend implements Backend {
   readonly defaultExecutionTimeoutMs: number
   private readonly bin: string
   private readonly anthropicBaseUrl: string | null
+  private readonly hostedSafeConnectorTools: string[]
   private readonly prefix: string
   private readonly spawner: Spawner
 
@@ -221,6 +223,7 @@ export class ClaudeBackend implements Backend {
     this.defaultExecutionTimeoutMs = opts.timeoutMs
     this.bin = opts.bin
     this.anthropicBaseUrl = opts.anthropicBaseUrl ?? null
+    this.hostedSafeConnectorTools = opts.hostedSafeConnectorTools ?? []
     this.prefix = `${this.name}/`
     this.spawner = opts.spawner ?? scopedHostSpawner
   }
@@ -612,19 +615,23 @@ export class ClaudeBackend implements Backend {
     // rejects that second channel. Claude receives the selected set through
     // `--mcp-config <path>`, with its tools auto-allowed in byob mode.
     //
-    // `--strict-mcp-config` goes on every launch, with or without a
-    // request MCP set, so no other MCP source joins it: not the
-    // operator's user-scope servers, not the local-scope servers the
-    // host's `~/.claude.json` keeps for this directory (which
-    // `--setting-sources` below does not drop), and not a workspace
-    // `.mcp.json`. The caller's MCP set is the entire MCP surface.
-    //
+    // Only an operator-enabled hosted-safe turn without request MCP may
+    // discover ambient connectors. Request-scoped and byob turns stay strict.
     // Custom tools come in via MCP — NOT via the OpenAI `tools[]`
     // emulation field. With MCP the caller's tools appear in
     // claude-code's native tool registry alongside Bash/Read/etc. and
     // get first-class calling semantics.
     if (mcp) args.push('--mcp-config', mcp.configPath)
-    args.push('--strict-mcp-config')
+    const connectorMode = mode === 'hosted-safe' && !mcp
+      && !req.agent_profile && !session?.metadata?.agent_profile
+      && this.hostedSafeConnectorTools.length > 0
+    if (connectorMode) {
+      args.push('--allowedTools', this.hostedSafeConnectorTools.join(','))
+      // Remove native Read/Glob/Grep too, which permission modes auto-allow.
+      args.push('--tools', '')
+    } else {
+      args.push('--strict-mcp-config')
+    }
     if (mcp && mode !== 'hosted-safe') {
       args.push('--allowedTools', buildMcpAllowList(mcp.serverNames))
     }
@@ -633,10 +640,10 @@ export class ClaudeBackend implements Backend {
     // caller provides every context source it wants (profile, system
     // prompt, MCP servers, prompt content). See CLAUDE_SETTING_SOURCE_FLAGS
     // for why this is not `--bare`; chat() also turns off auto-memory.
-    args.push(...CLAUDE_SETTING_SOURCE_FLAGS)
+    args.push(...(connectorMode ? ['--setting-sources', ''] : CLAUDE_SETTING_SOURCE_FLAGS))
 
-    // Per-mode permission posture. Native tools (Bash/Read/Edit/etc.)
-    // STAY ENABLED by design — the LLM should have full agentic
+    // Per-mode permission posture. Outside connector mode, native tools
+    // (Bash/Read/Edit/etc.) stay enabled by design — the LLM should have full agentic
     // capability and pick the right tool (native or MCP-exposed) per
     // task. `--dangerously-skip-permissions` is the explicit ask:
     // full permissions, every tool, no interactive grant prompts.
@@ -647,7 +654,9 @@ export class ClaudeBackend implements Backend {
     // sandbox-host enforces isolation at the VM layer.
     if (mode === 'hosted-safe') {
       args.push(
-        '--permission-mode', 'plan',
+        // Real CLI 2.1.332: plan blocks allowed mutating MCP tools.
+        // dontAsk runs allowlisted tools and denies unlisted read/write tools.
+        '--permission-mode', connectorMode ? 'dontAsk' : 'plan',
         '--disallowed-tools', 'Bash,Edit,Write,MultiEdit,NotebookEdit,WebFetch,WebSearch',
       )
     } else if (mode === 'byob') {

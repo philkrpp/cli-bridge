@@ -24,6 +24,8 @@ export interface Config extends NativeHarnessConfig {
     backends: Set<string>;
     /** Dedicated subscription consumers refuse API and unverified native routes. */
     subscriptionsOnly: boolean;
+    /** Opt-in ambient MCP allowlist for hosted-safe turns without request MCP. */
+    hostedSafeConnectorTools: string[];
     /** ACP-protocol agents driven via `<bin> acp` (AcpBackend). */
     hermesBin: string;
     openclawBin: string;

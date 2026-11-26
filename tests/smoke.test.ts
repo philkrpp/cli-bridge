@@ -1113,6 +1113,30 @@ describe('ClaudeBackend stdin payload + buildArgs', () => {
     expect(args[args.indexOf('--allowedTools') + 1]).toContain('request-server')
   })
 
+  it('connector mode restricts hosted-safe to the configured tools', () => {
+    const tools = ['mcp__claude_ai_Slack__*', 'mcp__claude_ai_CompLeadly_MCP__users_get']
+    const backend = new ClaudeBackend({ bin: '/nonexistent', timeoutMs: 1000, hostedSafeConnectorTools: tools })
+    const args = backend.buildArgs(baseReq, null, 'hosted-safe')
+    expect(args).not.toContain('--strict-mcp-config')
+    expect(args[args.indexOf('--allowedTools') + 1]).toBe(tools.join(','))
+    expect(args[args.indexOf('--permission-mode') + 1]).toBe('dontAsk')
+    expect(args[args.indexOf('--tools') + 1]).toBe('')
+    // Local permission grants otherwise extend dontAsk beyond the operator list.
+    expect(args[args.indexOf('--setting-sources') + 1]).toBe('')
+    expect(args[args.indexOf('--disallowed-tools') + 1]).toBe('Bash,Edit,Write,MultiEdit,NotebookEdit,WebFetch,WebSearch')
+    expect(args).not.toContain('--dangerously-skip-permissions')
+    expect(backend.buildArgs(baseReq, null, 'byob')).toContain('--strict-mcp-config')
+    // Explicit profiles retain their exact settings/MCP authority.
+    expect(backend.buildArgs({ ...baseReq, agent_profile: { name: 'explicit' } }, null, 'hosted-safe'))
+      .toContain('--strict-mcp-config')
+    const scoped = backend.buildArgs(baseReq, null, 'hosted-safe', {
+      configPath: '/tmp/request.json', serverNames: ['request'], cleanup() {},
+    })
+    expect(scoped).toContain('--strict-mcp-config')
+    expect(scoped).not.toContain('--allowedTools')
+    expect(scoped[scoped.indexOf('--permission-mode') + 1]).toBe('plan')
+  })
+
   it('hosted-safe mode still uses plan + disallowed-tools, not bypass', () => {
     const args = b.buildArgs(baseReq, null, 'hosted-safe')
     const i = args.indexOf('--permission-mode')

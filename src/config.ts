@@ -39,6 +39,8 @@ export interface Config extends NativeHarnessConfig {
   backends: Set<string>
   /** Dedicated subscription consumers refuse API and unverified native routes. */
   subscriptionsOnly: boolean
+  /** Opt-in ambient MCP allowlist for hosted-safe turns without request MCP. */
+  hostedSafeConnectorTools: string[]
   /** ACP-protocol agents driven via `<bin> acp` (AcpBackend). */
   hermesBin: string
   openclawBin: string
@@ -188,6 +190,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     asyncDurableWrites: parseOnOff('BRIDGE_ASYNC_DURABLE_WRITES', env.BRIDGE_ASYNC_DURABLE_WRITES, false),
     backends,
     subscriptionsOnly: parseOnOff('BRIDGE_SUBSCRIPTIONS_ONLY', env.BRIDGE_SUBSCRIPTIONS_ONLY, false),
+    hostedSafeConnectorTools: parseHostedSafeConnectorTools(env.BRIDGE_HOSTED_SAFE_CONNECTOR_TOOLS),
     ...Object.fromEntries(localHarnesses.flatMap(([name]) => [
       [`${name}Bin`, env[`${name.toUpperCase()}_BIN`] ?? (name === 'cursor' ? 'cursor-agent' : name)],
       [`${name}TimeoutMs`, parseExecutionTimeoutMs(`${name.toUpperCase()}_TIMEOUT_MS`, env[`${name.toUpperCase()}_TIMEOUT_MS`], name === 'codex' && !env.CLI_TIMEOUT_MS ? maxCodexSubscriptionTurnMs : defaultTimeout)],
@@ -382,4 +385,13 @@ function resolveJailPathLists(env: NodeJS.ProcessEnv): Pick<Config, 'jailReadabl
     console.warn(`${JAIL_RO_PATHS_ENV} is set but the jail floor is ${jailFloor(env)} — read-only extras apply only under fs-jail`)
   }
   return { jailReadablePaths, jailWritablePaths }
+}
+
+function parseHostedSafeConnectorTools(value: string | undefined): string[] {
+  if (!value?.trim()) return []
+  const tools = value.split(',').map(tool => tool.trim())
+  if (tools.some(tool => !/^mcp__[A-Za-z0-9_]+__(\*|[A-Za-z0-9_]+)$/.test(tool))) {
+    throw new Error('invalid BRIDGE_HOSTED_SAFE_CONNECTOR_TOOLS: expected MCP tool names or server wildcards')
+  }
+  return tools
 }

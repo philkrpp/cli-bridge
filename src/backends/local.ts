@@ -16,5 +16,6 @@ export function createLocalBackend(config: Config, name: typeof localHarnesses[n
   options: { spawner?: Spawner; stateDir?: string; jailEnv?: NodeJS.ProcessEnv } = {}) {
   const [, harness] = localHarnesses.find(([key]) => key === name)!
   const Backend = backends[name]
-  return new Backend({ bin: config[`${name}Bin`], harness, timeoutMs: config[`${name}TimeoutMs`], ...options })
+  return new Backend({ bin: config[`${name}Bin`], harness, timeoutMs: config[`${name}TimeoutMs`],
+    ...(name === 'claude' ? { hostedSafeConnectorTools: config.hostedSafeConnectorTools } : {}), ...options })
 }

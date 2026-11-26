@@ -697,6 +697,16 @@ bridge translates it to each CLI's native loader — no per-backend
 boilerplate, no prompt-injected tool surrogates: every CLI speaks
 MCP.
 
+For profile-less `hosted-safe` turns without request MCP, operators can opt into ambient
+claude.ai connectors through `BRIDGE_HOSTED_SAFE_CONNECTOR_TOOLS`, a comma-separated
+list of exact `mcp__<server>__<tool>` names or `mcp__<server>__*` wildcards.
+Invalid entries stop startup. This mode omits `--strict-mcp-config`, passes the
+list to `--allowedTools`, disables built-in tools with `--tools ""`, and uses
+`dontAsk` to deny unlisted MCP tools without interactive prompts. Workspace
+settings are excluded so their permission grants cannot extend the allowlist. Request MCP,
+`byob`, and an empty setting retain strict MCP isolation. Allow Slack/Trello by
+server wildcard and CompLeadly read tools by individually reviewed exact names.
+
 ### Wire shape
 
 The shape mirrors Claude Code's `mcp-config.json` so the same JSON can
