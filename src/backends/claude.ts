@@ -332,9 +332,10 @@ export class ClaudeBackend implements Backend {
       childEnv.ANTHROPIC_BASE_URL = this.anthropicBaseUrl
     }
 
-    // Argv mode: stdin is ignored. Stdin mode: stdin is piped (we
-    // write the NDJSON payload below). The split here matches the
-    // contract claude-code-cli expects for each --input-format.
+    // Claude skips pending ambient MCP connections when argv mode starts at
+    // EOF. Keep an empty pipe open for connector turns until native process
+    // exit; strict argv turns still ignore stdin and NDJSON turns write below.
+    const keepConnectorStdinOpen = mode === 'hosted-safe' && !args.includes('--strict-mcp-config')
     Object.assign(childEnv, provisioned.env)
     // Auto-memory lives in the host user's `~/.claude/projects/<cwd>/memory`
     // and is injected whatever `--setting-sources` says, so notes the host, or
@@ -347,7 +348,7 @@ export class ClaudeBackend implements Backend {
       await admitNativeSubscription(req, { env: childEnv, args, flags: args,
         cwd: cwd ?? process.cwd(), model: req.model, executor: this.spawner.executionEnvironment })
       spawned = await this.spawner(this.bin, args, {
-        stdio: userFitsInArgv ? ['ignore', 'pipe', 'pipe'] : ['pipe', 'pipe', 'pipe'],
+        stdio: userFitsInArgv && !keepConnectorStdinOpen ? ['ignore', 'pipe', 'pipe'] : ['pipe', 'pipe', 'pipe'],
         cwd,
         env: childEnv,
         ...(req.session_id ? { sessionId: req.session_id } : {}),
@@ -397,8 +398,8 @@ export class ClaudeBackend implements Backend {
 
       // Stdin-mode fallback path: write the NDJSON-framed user
       // message and close stdin so claude sees EOF. Argv-mode (the
-      // default fast path) carries the user text via `-p <text>` and
-      // child.stdin is 'ignore'.
+      // default fast path) carries the user text via `-p <text>`. The empty
+      // connector pipe stays open so ambient MCP initialization can finish.
       if (!userFitsInArgv) {
         if (!child.stdin) {
           throw new BackendError('claude subprocess has no stdin pipe', 'upstream')
