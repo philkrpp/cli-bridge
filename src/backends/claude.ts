@@ -47,6 +47,7 @@ import { scopedHostSpawner } from '../executors/scoped-host.js'
 import { resolveSpawnerCwd, type Spawner } from '../executors/types.js'
 import { assertSuccessfulHarnessExit, readProcessLines, waitForProcessClose } from './process-lines.js'
 import { BoundedDiagnosticBuffer } from './diagnostic-buffer.js'
+import { throwHarnessFailure } from './harness-failure.js'
 import { writeStdinPayload } from './stdin-payload.js'
 import { terminateSpawned } from '../executors/process-tree.js'
 import { nativeReasoningControl } from '@tangle-network/agent-interface'
@@ -382,6 +383,7 @@ export class ClaudeBackend implements Backend {
       let terminal: ClaudeStreamResult | undefined
       const observations = new Set<string>()
       let sawError: string | undefined
+      let rateLimitRejected = false
       let usage: ChatDelta['usage']
       const stderr = new BoundedDiagnosticBuffer()
       child.stderr?.on('data', (b) => { stderr.append(b) })
@@ -467,6 +469,12 @@ export class ClaudeBackend implements Backend {
           continue
         }
 
+        if (msg.type === 'rate_limit_event') {
+          const event = msg as { rate_limit_info?: { status?: unknown } }
+          if (event.rate_limit_info?.status === 'rejected') rateLimitRejected = true
+          continue
+        }
+
         if (msg.type === 'error') {
           const error = msg as { message?: string; error?: { message?: string } }
           sawError ??= sanitizeUpstreamErrorDetail(error.error?.message ?? error.message)
@@ -483,7 +491,7 @@ export class ClaudeBackend implements Backend {
         }
       }
 
-      await waitForProcessClose(child)
+      const exit = await waitForProcessClose(child)
       if (usage) yield { usage }
 
       if (signal.aborted) {
@@ -491,6 +499,11 @@ export class ClaudeBackend implements Backend {
         return
       }
 
+      // A structured provider rejection explains the native error even when the
+      // CLI exits 1 without useful stderr. A later successful result can recover.
+      if (rateLimitRejected && exit.signal === null && (terminal?.is_error || exit.code !== 0)) {
+        throwHarnessFailure({ type: 'rate_limit_error', message: 'Claude usage limit reached' })
+      }
       await assertSuccessfulHarnessExit(spawned, 'claude', () => stderr.render())
       if (sawError) throw new BackendError(`claude upstream error: ${sawError}`, 'upstream')
       if (terminal) {
