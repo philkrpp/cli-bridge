@@ -707,6 +707,22 @@ settings are excluded so their permission grants cannot extend the allowlist. Re
 `byob`, and an empty setting retain strict MCP isolation. Allow Slack/Trello by
 server wildcard and CompLeadly read tools by individually reviewed exact names.
 
+Two more Claude opt-ins use the seat's claude.ai account. Both expect a dedicated
+seat whose `~/.claude` (`CLAUDE_CONFIG_DIR`) holds only the account: no operator
+`CLAUDE.md`, hooks, user MCP servers or permission rules, because both load the `user`
+settings layer. Leave them off on an operator's own machine.
+
+- `BRIDGE_CLAUDE_HOSTED_SKILLS=1`: profile-less `hosted-safe` turns without request MCP
+  also get the synced claude.ai skills (`anthropic-skills:*`, stored under
+  `<CLAUDE_CONFIG_DIR>/skills/synced`, loaded only with the `user` layer). The turn runs
+  with `--setting-sources user`, `--tools Skill,Read`, `--allowedTools` = connector list +
+  `Skill` + `Read(//<CLAUDE_CONFIG_DIR>/skills/**)`, `dontAsk`, and in a fresh empty working
+  directory, because Claude always allows Read inside the working directory. Reads
+  elsewhere (including `.credentials.json`) are denied; Bash, Edit, Write and web stay off.
+- `BRIDGE_CLAUDE_FULL_ACCOUNT=1`: profile-less `byob` turns run with the whole account:
+  `--setting-sources user,project,local`, no `--strict-mcp-config` (claude.ai connectors
+  load next to request MCP), all tools. Profile turns stay isolated either way.
+
 ### Wire shape
 
 The shape mirrors Claude Code's `mcp-config.json` so the same JSON can
