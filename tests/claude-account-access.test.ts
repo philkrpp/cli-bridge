@@ -1,8 +1,8 @@
 import { spawn } from 'node:child_process'
-import { existsSync, readdirSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { ClaudeBackend } from '../src/backends/claude.js'
 import { createLocalBackend } from '../src/backends/local.js'
 import type { ChatRequest } from '../src/backends/types.js'
@@ -12,7 +12,29 @@ import type { Spawner } from '../src/executors/types.js'
 const req: ChatRequest = { model: 'claude/sonnet', messages: [{ role: 'user', content: 'test' }] }
 const profileReq: ChatRequest = { ...req, agent_profile: { name: 'p', tools: { Read: true } } }
 const connectors = ['mcp__claude_ai_Slack__*']
-const skillsRead = `Read(/${join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'), 'skills')}/**)`
+// A fake seat: <root>/home/node/.claude with skills, credentials and a sibling home dir.
+// Under the repo, not the shared tmpdir: the fence enumerates every sibling level.
+const root = realpathSync(mkdtempSync(join(process.cwd(), 'tests/.seat-')))
+const configDir = join(root, 'home/node/.claude')
+const previousConfigDir = process.env.CLAUDE_CONFIG_DIR
+beforeAll(() => {
+  mkdirSync(join(configDir, 'skills/synced/b/pdf'), { recursive: true })
+  mkdirSync(join(configDir, 'projects'), { recursive: true })
+  mkdirSync(join(root, 'home/node/.codex'), { recursive: true })
+  writeFileSync(join(configDir, '.credentials.json'), '{}')
+  writeFileSync(join(configDir, 'odd,name(1).txt'), 'x')
+  process.env.CLAUDE_CONFIG_DIR = configDir
+})
+afterAll(() => {
+  if (previousConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR
+  else process.env.CLAUDE_CONFIG_DIR = previousConfigDir
+  rmSync(root, { recursive: true, force: true })
+})
+const skillsRead = () => `Read(/${configDir}/skills/**)`
+function settingsOf(args: string[]): { disableAllHooks?: boolean; permissions?: { deny?: string[] } } {
+  const i = args.indexOf('--settings')
+  return i < 0 ? {} : JSON.parse(args[i + 1]!)
+}
 
 function backend(opts: { tools?: string[]; skills?: boolean; full?: boolean } = {}): ClaudeBackend {
   return new ClaudeBackend({ bin: 'claude', timeoutMs: 1000, hostedSafeConnectorTools: opts.tools ?? [],
@@ -56,7 +78,7 @@ describe('Claude account access argv', () => {
     const args = backend({ tools: connectors, skills: true }).buildArgs(req, null, 'hosted-safe')
     expect(flag(args, '--tools')).toBe('Skill,Read')
     expect(flag(args, '--setting-sources')).toBe('user')
-    expect(flag(args, '--allowedTools')).toBe([...connectors, 'Skill', skillsRead].join(','))
+    expect(flag(args, '--allowedTools')).toBe([...connectors, 'Skill', skillsRead()].join(','))
     expect(flag(args, '--permission-mode')).toBe('dontAsk')
     expect(flag(args, '--disallowed-tools')).toBe('Bash,Edit,Write,MultiEdit,NotebookEdit,WebFetch,WebSearch')
     expect(args).not.toContain('--strict-mcp-config')
@@ -64,7 +86,31 @@ describe('Claude account access argv', () => {
 
   it('enables hosted skills even without a connector allowlist', () => {
     const args = backend({ skills: true }).buildArgs(req, null, 'hosted-safe')
-    expect(flag(args, '--allowedTools')).toBe(['Skill', skillsRead].join(','))
+    expect(flag(args, '--allowedTools')).toBe(['Skill', skillsRead()].join(','))
+  })
+
+  it('denies every read beside the path to the skills dir and turns hooks off', () => {
+    const settings = settingsOf(backend({ skills: true }).buildArgs(req, null, 'hosted-safe'))
+    expect(settings.disableAllHooks).toBe(true)
+    const deny = settings.permissions?.deny ?? []
+    expect(deny).toEqual(expect.arrayContaining([
+      `Read(/${configDir}/.credentials.json)`,
+      `Read(/${configDir}/projects/**)`,
+      `Read(/${configDir}/odd,name(1).txt)`,
+      `Read(/${join(root, 'home/node/.codex')}/**)`,
+    ]))
+    expect(deny.some((rule) => rule.includes('/skills'))).toBe(false)
+  })
+
+  it('keeps hosted-skills turns with request MCP or a session profile strict', () => {
+    const b = backend({ tools: connectors, skills: true })
+    const withMcp = b.buildArgs(req, null, 'hosted-safe', { configPath: '/tmp/mcp.json', serverNames: ['x'], cleanup() {} } as never)
+    expect(withMcp).toContain('--strict-mcp-config')
+    const session = { externalId: 's', backend: 'claude-code', internalId: 'n', cwd: '/w', turns: 1, createdAt: 1, lastUsedAt: 1,
+      metadata: { agent_profile: { name: 'p' } } } as never
+    const withProfile = b.buildArgs(req, session, 'hosted-safe')
+    expect(withProfile).toContain('--strict-mcp-config')
+    expect(withProfile).not.toContain('--settings')
   })
 
   it('keeps hosted-safe profile turns isolated with skills on', () => {
@@ -108,5 +154,23 @@ describe('Claude hosted skills working directory', () => {
     expect(seen.entries).toEqual([])
     expect(seen.stdin).toBe('pipe')
     expect(existsSync(seen.cwd!)).toBe(false)
+  })
+
+  it('reuses one emptied directory per session so --resume finds the transcript', async () => {
+    const cwds: string[] = []
+    const entries: string[][] = []
+    const spawner: Spawner = async (_bin, _args, options) => {
+      cwds.push(String(options.cwd))
+      entries.push(readdirSync(String(options.cwd)))
+      writeFileSync(join(String(options.cwd), 'left-over.txt'), 'x')
+      const script = `console.log(JSON.stringify({type:'result',subtype:'success',session_id:'s',is_error:false,result:'ok'}))`
+      return { child: spawn(process.execPath, ['-e', script], { cwd: options.cwd, stdio: options.stdio }), release() {}, spawnError: () => null }
+    }
+    const b = new ClaudeBackend({ bin: 'claude', timeoutMs: 5000, spawner, hostedSkills: true })
+    for (let turn = 0; turn < 2; turn++) {
+      for await (const _ of b.chat({ ...req, mode: 'hosted-safe', session_id: 'thread-1' }, null, new AbortController().signal)) { /* drain */ }
+    }
+    expect(cwds[0]).toBe(cwds[1])
+    expect(entries).toEqual([[], []])
   })
 })

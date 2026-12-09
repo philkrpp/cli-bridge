@@ -717,8 +717,14 @@ settings layer. Leave them off on an operator's own machine.
   `<CLAUDE_CONFIG_DIR>/skills/synced`, loaded only with the `user` layer). The turn runs
   with `--setting-sources user`, `--tools Skill,Read`, `--allowedTools` = connector list +
   `Skill` + `Read(//<CLAUDE_CONFIG_DIR>/skills/**)`, `dontAsk`, and in a fresh empty working
-  directory, because Claude always allows Read inside the working directory. Reads
+  directory (one per session, emptied each turn, so `--resume` finds the transcript),
+  because Claude always allows Read inside the working directory. A skill's `allowed-tools`
+  pre-approves tools for its turn, so the bridge also passes `--settings` with
+  `disableAllHooks` and a `permissions.deny` fence: `Read` on every entry beside the path
+  from `/` to the skills dir, rebuilt each turn (deny rules beat skill grants). Reads
   elsewhere (including `.credentials.json`) are denied; Bash, Edit, Write and web stay off.
+  A seat path with more than 1000 siblings along the way fails the turn instead. Under a
+  request jail the seat's skills are not mounted, so jailed turns see none.
 - `BRIDGE_CLAUDE_FULL_ACCOUNT=1`: profile-less `byob` turns run with the whole account:
   `--setting-sources user,project,local`, no `--strict-mcp-config` (claude.ai connectors
   load next to request MCP), all tools. Profile turns stay isolated either way.
