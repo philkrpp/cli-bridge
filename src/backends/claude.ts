@@ -19,7 +19,9 @@
  * model-id prefixes makes the choice explicit at call time.
  */
 
-import { dirname } from 'node:path'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
 import type { Backend, ChatDelta, ChatRequest, BackendHealth } from './types.js'
 import { versionHealth } from './health.js'
 import { BackendError, JSON_MODE_DIRECTIVE, wantsJsonObject } from './types.js'
@@ -206,6 +208,10 @@ export interface ClaudeBackendOptions {
    */
   anthropicBaseUrl?: string | null
   hostedSafeConnectorTools?: string[]
+  /** Hosted-safe ambient turns also get the seat's synced claude.ai skills. */
+  hostedSkills?: boolean
+  /** Profile-less byob turns run with the seat's full account. */
+  fullAccount?: boolean
   /** Subprocess spawner; defaults to the host executor. */
   spawner?: Spawner
 }
@@ -216,6 +222,8 @@ export class ClaudeBackend implements Backend {
   private readonly bin: string
   private readonly anthropicBaseUrl: string | null
   private readonly hostedSafeConnectorTools: string[]
+  private readonly hostedSkills: boolean
+  private readonly fullAccount: boolean
   private readonly prefix: string
   private readonly spawner: Spawner
 
@@ -225,6 +233,8 @@ export class ClaudeBackend implements Backend {
     this.bin = opts.bin
     this.anthropicBaseUrl = opts.anthropicBaseUrl ?? null
     this.hostedSafeConnectorTools = opts.hostedSafeConnectorTools ?? []
+    this.hostedSkills = opts.hostedSkills ?? false
+    this.fullAccount = opts.fullAccount ?? false
     this.prefix = `${this.name}/`
     this.spawner = opts.spawner ?? scopedHostSpawner
   }
@@ -322,6 +332,14 @@ export class ClaudeBackend implements Backend {
     if (mcpMaterialized) {
       registerJailReadable(req.jailSpec, dirname(mcpMaterialized.configPath))
     }
+    // Claude always lets Read open the working directory, so a skills turn
+    // runs in a fresh empty one instead of the bridge's own (/app) tree.
+    const skillsCwd = this.ambientAccess(req, session, mode, mcpMaterialized) === 'hosted-skills'
+      ? mkdtempSync(join(tmpdir(), 'cli-bridge-skills-'))
+      : undefined
+    if (skillsCwd) registerJailReadable(req.jailSpec, skillsCwd)
+    const turnCwd = skillsCwd ?? cwd
+    const removeSkillsCwd = (): void => { if (skillsCwd) rmSync(skillsCwd, { recursive: true, force: true }) }
     const args = this.buildArgs(req, session, mode, mcpMaterialized, {
       userTextForArgv: userFitsInArgv ? userText : undefined,
       profilePrompt,
@@ -335,7 +353,7 @@ export class ClaudeBackend implements Backend {
     // Claude skips pending ambient MCP connections when argv mode starts at
     // EOF. Keep an empty pipe open for connector turns until native process
     // exit; strict argv turns still ignore stdin and NDJSON turns write below.
-    const keepConnectorStdinOpen = mode === 'hosted-safe' && !args.includes('--strict-mcp-config')
+    const keepConnectorStdinOpen = !args.includes('--strict-mcp-config')
     Object.assign(childEnv, provisioned.env)
     // Auto-memory lives in the host user's `~/.claude/projects/<cwd>/memory`
     // and is injected whatever `--setting-sources` says, so notes the host, or
@@ -346,10 +364,10 @@ export class ClaudeBackend implements Backend {
     let spawned: Awaited<ReturnType<Spawner>>
     try {
       await admitNativeSubscription(req, { env: childEnv, args, flags: args,
-        cwd: cwd ?? process.cwd(), model: req.model, executor: this.spawner.executionEnvironment })
+        cwd: turnCwd ?? process.cwd(), model: req.model, executor: this.spawner.executionEnvironment })
       spawned = await this.spawner(this.bin, args, {
         stdio: userFitsInArgv && !keepConnectorStdinOpen ? ['ignore', 'pipe', 'pipe'] : ['pipe', 'pipe', 'pipe'],
-        cwd,
+        cwd: turnCwd,
         env: childEnv,
         ...(req.session_id ? { sessionId: req.session_id } : {}),
         ...(req.jailSpec ? { jail: req.jailSpec } : {}),
@@ -359,6 +377,7 @@ export class ClaudeBackend implements Backend {
       })
     } catch (error) {
       mcpMaterialized?.cleanup()
+      removeSkillsCwd()
       throw error
     }
     const child = spawned.child
@@ -532,7 +551,31 @@ export class ClaudeBackend implements Backend {
       await terminateSpawned(spawned)
       releaseSpawner()
       mcpMaterialized?.cleanup()
+      removeSkillsCwd()
     }
+  }
+
+  /**
+   * Which ambient account surface a turn gets beyond its own request.
+   *
+   *   connectors     hosted-safe, operator connector allowlist only
+   *   hosted-skills  hosted-safe plus the seat's synced claude.ai skills
+   *   full           byob with the seat's whole account
+   *
+   * Request MCP and agent profiles keep a turn strict: the caller then owns
+   * its whole tool surface.
+   */
+  private ambientAccess(
+    req: ChatRequest,
+    session: SessionRecord | null,
+    mode: BridgeMode,
+    mcp: { configPath: string } | null | undefined,
+  ): 'connectors' | 'hosted-skills' | 'full' | null {
+    if (req.agent_profile || session?.metadata?.agent_profile) return null
+    if (mode === 'byob') return this.fullAccount ? 'full' : null
+    if (mode !== 'hosted-safe' || mcp) return null
+    if (this.hostedSkills) return 'hosted-skills'
+    return this.hostedSafeConnectorTools.length > 0 ? 'connectors' : null
   }
 
   /**
@@ -636,14 +679,19 @@ export class ClaudeBackend implements Backend {
     // claude-code's native tool registry alongside Bash/Read/etc. and
     // get first-class calling semantics.
     if (mcp) args.push('--mcp-config', mcp.configPath)
-    const connectorMode = mode === 'hosted-safe' && !mcp
-      && !req.agent_profile && !session?.metadata?.agent_profile
-      && this.hostedSafeConnectorTools.length > 0
+    const ambient = this.ambientAccess(req, session, mode, mcp)
+    const connectorMode = ambient === 'connectors' || ambient === 'hosted-skills'
     if (connectorMode) {
-      args.push('--allowedTools', this.hostedSafeConnectorTools.join(','))
+      // Synced claude.ai skills live under the config dir; Read is limited to
+      // them (the empty per-turn cwd covers Claude's own working-dir allowance).
+      const skillsDir = join(resolve(process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')), 'skills')
+      const allowed = ambient === 'hosted-skills'
+        ? [...this.hostedSafeConnectorTools, 'Skill', `Read(/${skillsDir}/**)`]
+        : this.hostedSafeConnectorTools
+      args.push('--allowedTools', allowed.join(','))
       // Remove native Read/Glob/Grep too, which permission modes auto-allow.
-      args.push('--tools', '')
-    } else {
+      args.push('--tools', ambient === 'hosted-skills' ? 'Skill,Read' : '')
+    } else if (ambient !== 'full') {
       args.push('--strict-mcp-config')
     }
     if (mcp && mode !== 'hosted-safe') {
@@ -654,7 +702,12 @@ export class ClaudeBackend implements Backend {
     // caller provides every context source it wants (profile, system
     // prompt, MCP servers, prompt content). See CLAUDE_SETTING_SOURCE_FLAGS
     // for why this is not `--bare`; chat() also turns off auto-memory.
-    args.push(...(connectorMode ? ['--setting-sources', ''] : CLAUDE_SETTING_SOURCE_FLAGS))
+    // Synced claude.ai skills load only with the `user` layer; on a dedicated
+    // bridge seat that layer holds the account, not an operator's own config.
+    args.push(...(ambient === 'hosted-skills' ? ['--setting-sources', 'user']
+      : ambient === 'connectors' ? ['--setting-sources', '']
+        : ambient === 'full' ? ['--setting-sources', 'user,project,local']
+          : CLAUDE_SETTING_SOURCE_FLAGS))
 
     // Per-mode permission posture. Outside connector mode, native tools
     // (Bash/Read/Edit/etc.) stay enabled by design — the LLM should have full agentic

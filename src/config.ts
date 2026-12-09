@@ -41,6 +41,10 @@ export interface Config extends NativeHarnessConfig {
   subscriptionsOnly: boolean
   /** Opt-in ambient MCP allowlist for hosted-safe turns without request MCP. */
   hostedSafeConnectorTools: string[]
+  /** Opt-in: hosted-safe ambient turns load the seat's synced claude.ai skills (Skill + skills-dir Read). */
+  claudeHostedSkills: boolean
+  /** Opt-in: profile-less byob Claude turns run with the seat's full account (user layer, all connectors). */
+  claudeFullAccount: boolean
   /** ACP-protocol agents driven via `<bin> acp` (AcpBackend). */
   hermesBin: string
   openclawBin: string
@@ -191,6 +195,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     backends,
     subscriptionsOnly: parseOnOff('BRIDGE_SUBSCRIPTIONS_ONLY', env.BRIDGE_SUBSCRIPTIONS_ONLY, false),
     hostedSafeConnectorTools: parseHostedSafeConnectorTools(env.BRIDGE_HOSTED_SAFE_CONNECTOR_TOOLS),
+    claudeHostedSkills: parseOnOff('BRIDGE_CLAUDE_HOSTED_SKILLS', env.BRIDGE_CLAUDE_HOSTED_SKILLS, false),
+    claudeFullAccount: parseOnOff('BRIDGE_CLAUDE_FULL_ACCOUNT', env.BRIDGE_CLAUDE_FULL_ACCOUNT, false),
     ...Object.fromEntries(localHarnesses.flatMap(([name]) => [
       [`${name}Bin`, env[`${name.toUpperCase()}_BIN`] ?? (name === 'cursor' ? 'cursor-agent' : name)],
       [`${name}TimeoutMs`, parseExecutionTimeoutMs(`${name.toUpperCase()}_TIMEOUT_MS`, env[`${name.toUpperCase()}_TIMEOUT_MS`], name === 'codex' && !env.CLI_TIMEOUT_MS ? maxCodexSubscriptionTurnMs : defaultTimeout)],

@@ -17,5 +17,6 @@ export function createLocalBackend(config: Config, name: typeof localHarnesses[n
   const [, harness] = localHarnesses.find(([key]) => key === name)!
   const Backend = backends[name]
   return new Backend({ bin: config[`${name}Bin`], harness, timeoutMs: config[`${name}TimeoutMs`],
-    ...(name === 'claude' ? { hostedSafeConnectorTools: config.hostedSafeConnectorTools } : {}), ...options })
+    ...(name === 'claude' ? { hostedSafeConnectorTools: config.hostedSafeConnectorTools,
+      hostedSkills: config.claudeHostedSkills, fullAccount: config.claudeFullAccount } : {}), ...options })
 }
