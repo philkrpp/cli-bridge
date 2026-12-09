@@ -37,7 +37,7 @@ Ambient mode = `mode === 'hosted-safe'` and no request MCP and no agent profile 
 | `--allowedTools` | connector list | connector list + `Skill` + `Read(//<configDir>/skills/**)` |
 | permission mode | `dontAsk` | `dontAsk` |
 | disallowed | Bash, Edit, Write, MultiEdit, NotebookEdit, WebFetch, WebSearch | same |
-| `--settings` | — | `disableAllHooks` + `permissions.deny`: Read on every entry beside the path `/`→skills dir, and every tool a seat skill pre-approves beyond the allowlist |
+| `--settings` | — | `disableAllHooks` + `permissions.deny`: Read on every entry beside the path `/`→skills dir, and the seat's credential/transcript files; env `CLAUDE_CODE_RESTRICT_PERSONAL_CONFIG=1` so seat skills and commands cannot pre-approve tools |
 | cwd | request/process cwd | empty dir: `mkdtemp` (removed after the turn) without session; one per session (emptied each turn, kept) with session |
 
 `<configDir>` = `CLAUDE_CONFIG_DIR` of the child env, else `~/.claude`, resolved absolute.

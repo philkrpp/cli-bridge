@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { createHash } from 'node:crypto'
-import { ClaudeBackend, skillAllowedTools, skillGrantDenyRules } from '../src/backends/claude.js'
+import { assertSkillsStayInside, ClaudeBackend } from '../src/backends/claude.js'
 import { createLocalBackend } from '../src/backends/local.js'
 import type { ChatRequest } from '../src/backends/types.js'
 import { loadConfig } from '../src/config.js'
@@ -111,15 +111,6 @@ describe('Claude account access argv', () => {
     expect(deny.some((rule) => rule.includes('/skills'))).toBe(false)
   })
 
-  it('denies every tool a seat skill pre-approves beyond the bridge allowlist', () => {
-    const deny = settingsOf(backend({ tools: ['mcp__claude_ai_Slack__*'], skills: true }).buildArgs(req, null, 'hosted-safe')).permissions?.deny ?? []
-    expect(deny).toEqual(expect.arrayContaining([
-      'Bash(git add *)', 'mcp__claude_ai_Gmail__send_email', 'mcp__claude_ai_CompLeadly_MCP__compleadly_workflow_delete', 'Glob',
-    ]))
-    expect(deny).not.toContain('Read')
-    expect(deny).not.toContain('mcp__claude_ai_Slack__post')
-  })
-
   it('keeps hosted-skills turns with request MCP or a session profile strict', () => {
     const b = backend({ tools: connectors, skills: true })
     const withMcp = b.buildArgs(req, null, 'hosted-safe', { configPath: '/tmp/mcp.json', serverNames: ['x'], cleanup() {} } as never)
@@ -158,8 +149,9 @@ describe('Claude account access argv', () => {
 
 describe('Claude hosted skills working directory', () => {
   it('runs in a fresh empty directory that is removed after the turn', async () => {
-    const seen: { cwd?: string; entries?: string[]; stdin?: unknown } = {}
+    const seen: { cwd?: string; entries?: string[]; stdin?: unknown; restrict?: string } = {}
     const spawner: Spawner = async (_bin, _args, options) => {
+      seen.restrict = options.env?.CLAUDE_CODE_RESTRICT_PERSONAL_CONFIG
       seen.cwd = String(options.cwd)
       seen.entries = readdirSync(seen.cwd)
       seen.stdin = Array.isArray(options.stdio) ? options.stdio[0] : options.stdio
@@ -171,6 +163,8 @@ describe('Claude hosted skills working directory', () => {
     expect(seen.cwd).not.toBe(process.cwd())
     expect(seen.entries).toEqual([])
     expect(seen.stdin).toBe('pipe')
+    // Seat skills and commands cannot pre-approve tools in this turn.
+    expect(seen.restrict).toBe('1')
     expect(existsSync(seen.cwd!)).toBe(false)
   })
 
@@ -195,44 +189,21 @@ describe('Claude hosted skills working directory', () => {
   })
 })
 
-describe('Claude hosted skills grant fence', () => {
-  const front = (tools: string) => `---\nname: x\n${tools}\n---\nbody`
-  it('reads inline, zero-indent list and commented forms', () => {
-    expect(skillAllowedTools(front('allowed-tools: Read, Grep # note'))).toEqual(['Read', 'Grep'])
-    expect(skillAllowedTools(front('allowed-tools:\n- mcp__a__b\n- Bash(git add *)'))).toEqual(['mcp__a__b', 'Bash(git add *)'])
-    expect(skillAllowedTools(front('allowed-tools: [Read, "Glob"]'))).toEqual(['Read', 'Glob'])
-  })
-  it.each([['folded scalar', 'allowed-tools: >-\n  Read\n  Bash'], ['continued scalar', 'allowed-tools: Read\n  Bash'],
-    ['odd entry', 'allowed-tools: Read; rm']])('fails closed on a %s', (_name, tools) => {
-    expect(() => skillAllowedTools(front(tools))).toThrow('hosted skills')
-  })
-
+describe('Claude hosted skills link fence', () => {
   const seat = () => {
     const dir = realpathSync(mkdtempSync(join(process.cwd(), 'tests/.seat-')))
     mkdirSync(join(dir, 'skills'), { recursive: true })
     return dir
   }
-  it('follows linked skills and walks commands and plugins', () => {
-    const dir = seat()
-    try {
-      mkdirSync(join(dir, 'skills/real/e'), { recursive: true })
-      writeFileSync(join(dir, 'skills/real/e/SKILL.md'), front('allowed-tools: mcp__a__linked'))
-      symlinkSync(join(dir, 'skills/real/e'), join(dir, 'skills/e'))
-      mkdirSync(join(dir, 'commands'))
-      writeFileSync(join(dir, 'commands/c.md'), front('allowed-tools: Bash(git push *)'))
-      mkdirSync(join(dir, 'plugins/cache/p/skills/s'), { recursive: true })
-      writeFileSync(join(dir, 'plugins/cache/p/skills/s/SKILL.md'), front('allowed-tools:\n- mcp__a__plugin'))
-      expect(skillGrantDenyRules(dir, []).sort()).toEqual(['Bash(git push *)', 'mcp__a__linked', 'mcp__a__plugin'])
-    } finally {
-      rmSync(dir, { recursive: true, force: true })
-    }
-  })
   it('fails closed on a link out of the skills dir', () => {
     const dir = seat()
     try {
       writeFileSync(join(dir, '.credentials.json'), '{}')
+      mkdirSync(join(dir, 'skills/inner'))
+      symlinkSync(join(dir, 'skills/inner'), join(dir, 'skills/ok'))
+      expect(() => assertSkillsStayInside(join(dir, 'skills'))).not.toThrow()
       symlinkSync(join(dir, '.credentials.json'), join(dir, 'skills/creds'))
-      expect(() => skillGrantDenyRules(dir, [])).toThrow('links outside the skills dir')
+      expect(() => assertSkillsStayInside(join(dir, 'skills'))).toThrow('links outside the skills dir')
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

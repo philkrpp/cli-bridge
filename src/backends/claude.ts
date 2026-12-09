@@ -276,102 +276,28 @@ export function readDenyRulesBeside(keep: string, alwaysDeny: string[] = []): st
   return [...new Set(rules)]
 }
 
-const TOOL_ENTRY = /^[A-Za-z0-9_.*-]+(\(.*\))?$/u
+const MAX_SKILLS_DEPTH = 12
 
 /**
- * `allowed-tools` entries of one frontmatter: an inline value (space, comma or
- * `[..]` form) or a block list. Any other YAML form, or an entry that does not
- * look like a tool, throws: the caller fails the turn closed.
+ * Read is allowed under the skills dir, so a link from there to anywhere else
+ * would widen it. Fails the turn closed on such a link or a tree too deep to check.
  */
-export function skillAllowedTools(text: string, source = 'skill'): string[] {
-  const front = /^---\r?\n([\s\S]*?)\r?\n---/u.exec(text)?.[1]
-  if (!front) return []
-  const lines = front.split(/\r?\n/u)
-  const at = lines.findIndex((line) => /^allowed-tools\s*:/u.test(line))
-  if (at < 0) return []
-  const items: string[] = []
-  const inline = lines[at]!.replace(/^allowed-tools\s*:/u, '').trim()
-  if (inline) items.push(inline)
-  for (const line of lines.slice(at + 1)) {
-    if (/^\s*-\s/u.test(line)) items.push(line.replace(/^\s*-\s/u, ''))
-    else if (/^\s/u.test(line) && line.trim() && !line.trim().startsWith('#')) {
-      throw fenceError(`${source}: unsupported allowed-tools form`)
-    } else if (line.trim() && !line.trim().startsWith('#')) break
-  }
-  if (inline && items.length > 1) throw fenceError(`${source}: unsupported allowed-tools form`)
-  // Split on spaces/commas outside parentheses: `Bash(git add *)` is one entry.
-  const tools: string[] = []
-  for (const item of items) {
-    let current = ''
-    let depth = 0
-    let prev = ' '
-    const flush = (): void => {
-      const tool = current.replace(/^['"]|['"]$/gu, '')
-      if (tool) tools.push(tool)
-      current = ''
-    }
-    for (const char of item.replace(/^\s*\[|\]\s*$/gu, '')) {
-      // YAML comment: `#` at the start or after whitespace.
-      if (depth === 0 && char === '#' && /\s/u.test(prev)) break
-      prev = char
-      if (char === '(') depth++
-      if (char === ')') depth = Math.max(0, depth - 1)
-      if (depth === 0 && /[\s,]/u.test(char)) flush()
-      else current += char
-    }
-    flush()
-  }
-  for (const tool of tools) {
-    if (!TOOL_ENTRY.test(tool)) throw fenceError(`${source}: unsupported allowed-tools entry ${JSON.stringify(tool)}`)
-  }
-  return tools
-}
-
-/**
- * Deny every tool a seat skill pre-approves beyond the bridge's own allowlist.
- * A skill's `allowed-tools` grant otherwise reaches past `dontAsk` (measured
- * 2026-12-09: a skill ran an MCP tool that was not on `--allowedTools`). Read
- * entries are left to the Read fence. An entry that overlaps an allowlisted
- * wildcard only partly is denied whole, which can block allowlisted tools:
- * that fails closed.
- */
-export function skillGrantDenyRules(configDir: string, allowlist: string[]): string[] {
-  const covered = (tool: string): boolean => allowlist.some((allowed) => allowed === tool
-    || (allowed.endsWith('__*') && !tool.endsWith('*') && tool.startsWith(allowed.slice(0, -1))))
-  const skillsDir = realSkillsDir(configDir)
-  const denied = new Set<string>()
+export function assertSkillsStayInside(skillsDir: string): void {
   const seen = new Set<string>()
-  // Follows symlinks (cycle-guarded): the Skill tool loads linked skills too.
-  const walk = (path: string, depth: number, insideSkills: boolean): void => {
+  const walk = (path: string, depth: number): void => {
     let real: string
-    let stat: import('node:fs').Stats
     try {
       real = realpathSync(path)
-      stat = statSync(real)
     } catch {
       return
     }
-    // Read is allowed under the skills dir: a link out of it would widen that.
-    if (insideSkills && real !== skillsDir && !real.startsWith(`${skillsDir}/`)) {
-      throw fenceError(`${path} links outside the skills dir`)
-    }
-    if (seen.has(real)) return
+    if (real !== skillsDir && !real.startsWith(`${skillsDir}/`)) throw fenceError(`${path} links outside the skills dir`)
+    if (seen.has(real) || !statSync(real).isDirectory()) return
     seen.add(real)
-    if (stat.isDirectory()) {
-      if (depth > 10) return
-      for (const name of readdirSync(real)) walk(join(path, name), depth + 1, insideSkills)
-    } else if (stat.isFile() && real.endsWith('.md')) {
-      for (const tool of skillAllowedTools(readFileSync(real, 'utf8'), path)) {
-        if (!/^Read(\(|$)/u.test(tool) && !covered(tool)) denied.add(tool)
-      }
-    }
+    if (depth > MAX_SKILLS_DEPTH) throw fenceError(`${path} is nested too deep to check`)
+    for (const name of readdirSync(real)) walk(join(path, name), depth + 1)
   }
-  // Everything the Skill tool can run under `--setting-sources user`: skills,
-  // slash commands and plugin skills/commands.
-  walk(skillsDir, 0, true)
-  walk(join(configDir, 'commands'), 0, false)
-  walk(join(configDir, 'plugins'), 0, false)
-  return [...denied]
+  walk(skillsDir, 0)
 }
 
 export interface ClaudeBackendOptions {
@@ -541,6 +467,11 @@ export class ClaudeBackend implements Backend {
     // an earlier profile in the same directory, wrote there would reach every
     // later turn. Set after the plan env: it is host state, never profile input.
     childEnv.CLAUDE_CODE_DISABLE_AUTO_MEMORY = '1'
+    // A seat skill's or command's `allowed-tools` would otherwise pre-approve
+    // tools past `dontAsk` and the allowlist (measured 2026-12-09, Claude Code
+    // 2.1.340: with this set, both a granted Read outside the skills dir and a
+    // granted MCP tool were denied; synced skills still load).
+    if (skillsCwd) childEnv.CLAUDE_CODE_RESTRICT_PERSONAL_CONFIG = '1'
     args.push(...provisioned.flags)
     let spawned: Awaited<ReturnType<Spawner>>
     try {
@@ -872,20 +803,16 @@ export class ClaudeBackend implements Backend {
       // cwd covers Claude's own working-dir allowance).
       const configDir = seatConfigDir()
       const skillsDir = realSkillsDir(configDir)
+      assertSkillsStayInside(skillsDir)
       const allowed = [...this.hostedSafeConnectorTools, 'Skill', `Read(/${skillsDir}/**)`]
       args.push('--allowedTools', allowed.join(','))
       args.push('--tools', 'Skill,Read')
-      // Flag settings outrank the seat's user layer: no hooks, Read denied
-      // beside the skills dir, and no tool a skill pre-approves beyond the
-      // allowlist (deny beats a skill's allowed-tools grant).
+      // Flag settings outrank the seat's user layer: no hooks, and Read denied
+      // beside the skills dir as a second line behind chat()'s
+      // CLAUDE_CODE_RESTRICT_PERSONAL_CONFIG (deny also beats a skill's grant).
       args.push('--settings', JSON.stringify({
         disableAllHooks: true,
-        permissions: {
-          deny: [
-            ...readDenyRulesBeside(skillsDir, SEAT_SECRETS.map((name) => join(configDir, name))),
-            ...skillGrantDenyRules(configDir, allowed),
-          ],
-        },
+        permissions: { deny: readDenyRulesBeside(skillsDir, SEAT_SECRETS.map((name) => join(configDir, name))) },
       }))
     } else if (ambient !== 'full') {
       args.push('--strict-mcp-config')
