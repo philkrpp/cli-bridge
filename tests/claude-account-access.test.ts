@@ -1,9 +1,10 @@
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { ClaudeBackend } from '../src/backends/claude.js'
+import { createHash } from 'node:crypto'
+import { ClaudeBackend, skillAllowedTools, skillGrantDenyRules } from '../src/backends/claude.js'
 import { createLocalBackend } from '../src/backends/local.js'
 import type { ChatRequest } from '../src/backends/types.js'
 import { loadConfig } from '../src/config.js'
@@ -104,6 +105,8 @@ describe('Claude account access argv', () => {
       `Read(/${configDir}/projects/**)`,
       `Read(/${configDir}/odd,name(1).txt)`,
       `Read(/${join(root, 'home/node/.codex')}/**)`,
+      // Denied before it exists: a file created after the snapshot stays fenced.
+      `Read(/${configDir}/todos/**)`,
     ]))
     expect(deny.some((rule) => rule.includes('/skills'))).toBe(false)
   })
@@ -189,5 +192,63 @@ describe('Claude hosted skills working directory', () => {
     expect(entries).toEqual([[], []])
     // The session dir itself stays: a concurrent turn of the session may run in it.
     expect(existsSync(cwds[0]!)).toBe(true)
+  })
+})
+
+describe('Claude hosted skills grant fence', () => {
+  const front = (tools: string) => `---\nname: x\n${tools}\n---\nbody`
+  it('reads inline, zero-indent list and commented forms', () => {
+    expect(skillAllowedTools(front('allowed-tools: Read, Grep # note'))).toEqual(['Read', 'Grep'])
+    expect(skillAllowedTools(front('allowed-tools:\n- mcp__a__b\n- Bash(git add *)'))).toEqual(['mcp__a__b', 'Bash(git add *)'])
+    expect(skillAllowedTools(front('allowed-tools: [Read, "Glob"]'))).toEqual(['Read', 'Glob'])
+  })
+  it.each([['folded scalar', 'allowed-tools: >-\n  Read\n  Bash'], ['continued scalar', 'allowed-tools: Read\n  Bash'],
+    ['odd entry', 'allowed-tools: Read; rm']])('fails closed on a %s', (_name, tools) => {
+    expect(() => skillAllowedTools(front(tools))).toThrow('hosted skills')
+  })
+
+  const seat = () => {
+    const dir = realpathSync(mkdtempSync(join(process.cwd(), 'tests/.seat-')))
+    mkdirSync(join(dir, 'skills'), { recursive: true })
+    return dir
+  }
+  it('follows linked skills and walks commands and plugins', () => {
+    const dir = seat()
+    try {
+      mkdirSync(join(dir, 'skills/real/e'), { recursive: true })
+      writeFileSync(join(dir, 'skills/real/e/SKILL.md'), front('allowed-tools: mcp__a__linked'))
+      symlinkSync(join(dir, 'skills/real/e'), join(dir, 'skills/e'))
+      mkdirSync(join(dir, 'commands'))
+      writeFileSync(join(dir, 'commands/c.md'), front('allowed-tools: Bash(git push *)'))
+      mkdirSync(join(dir, 'plugins/cache/p/skills/s'), { recursive: true })
+      writeFileSync(join(dir, 'plugins/cache/p/skills/s/SKILL.md'), front('allowed-tools:\n- mcp__a__plugin'))
+      expect(skillGrantDenyRules(dir, []).sort()).toEqual(['Bash(git push *)', 'mcp__a__linked', 'mcp__a__plugin'])
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+  it('fails closed on a link out of the skills dir', () => {
+    const dir = seat()
+    try {
+      writeFileSync(join(dir, '.credentials.json'), '{}')
+      symlinkSync(join(dir, '.credentials.json'), join(dir, 'skills/creds'))
+      expect(() => skillGrantDenyRules(dir, [])).toThrow('links outside the skills dir')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+  it('refuses a planted session dir that is not private', async () => {
+    const target = realpathSync(mkdtempSync(join(process.cwd(), 'tests/.seat-')))
+    const sessionDir = join(tmpdir(), `cli-bridge-skills-${createHash('sha256').update('planted').digest('hex').slice(0, 24)}`)
+    rmSync(sessionDir, { recursive: true, force: true })
+    symlinkSync(target, sessionDir)
+    try {
+      const b = new ClaudeBackend({ bin: 'claude', timeoutMs: 1000, hostedSkills: true })
+      const run = async () => { for await (const _ of b.chat({ ...req, mode: 'hosted-safe', session_id: 'planted' }, null, new AbortController().signal)) { /* drain */ } }
+      await expect(run()).rejects.toThrow('not a private directory')
+    } finally {
+      rmSync(sessionDir, { force: true })
+      rmSync(target, { recursive: true, force: true })
+    }
   })
 })

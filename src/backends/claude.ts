@@ -20,7 +20,7 @@
  */
 
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import type { Backend, ChatDelta, ChatRequest, BackendHealth } from './types.js'
@@ -208,6 +208,11 @@ function emptySkillsCwd(sessionId: string | undefined): { dir: string; removeAft
     // shortcut: one empty dir per session stays in tmpdir until the container restarts; prune by age if sessions grow unbounded.
     const dir = join(tmpdir(), `cli-bridge-skills-${createHash('sha256').update(sessionId).digest('hex').slice(0, 24)}`)
     mkdirSync(dir, { recursive: true, mode: 0o700 })
+    // A predictable path in a shared tmpdir: only reuse a real dir this user owns alone.
+    const stat = lstatSync(dir)
+    if (!stat.isDirectory() || stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0) {
+      throw new Error(`${dir} is not a private directory of this user`)
+    }
     for (const entry of readdirSync(dir)) rmSync(join(dir, entry), { recursive: true, force: true })
     return { dir, removeAfterTurn: false }
   } catch (error) {
@@ -215,10 +220,23 @@ function emptySkillsCwd(sessionId: string | undefined): { dir: string; removeAft
   }
 }
 
-/** The seat's synced claude.ai skills dir, symlinks resolved so permission rules match. */
-function seatSkillsDir(): string {
-  const dir = join(resolve(process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')), 'skills')
+/** The seat's config dir, symlinks resolved so permission rules match. */
+function seatConfigDir(): string {
+  const dir = resolve(process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'))
   return existsSync(dir) ? realpathSync(dir) : dir
+}
+
+function realSkillsDir(configDir: string): string {
+  const dir = join(configDir, 'skills')
+  return existsSync(dir) ? realpathSync(dir) : dir
+}
+
+/** Seat files a skills turn must never read, denied even before they exist. */
+const SEAT_SECRETS = ['.credentials.json', '.claude.json', '.claude.json.backup', 'projects', 'session-env', 'todos',
+  'shell-snapshots', 'settings.json', 'settings.local.json', 'ccswitch']
+
+function fenceError(message: string): BackendError {
+  return new BackendError(`hosted skills: ${message}`, 'not_configured')
 }
 
 const MAX_READ_DENY_RULES = 2000
@@ -230,8 +248,8 @@ const MAX_READ_DENY_RULES = 2000
  * rule), but deny rules still win, so this keeps Read inside `keep` whatever a
  * synced skill declares. Built per turn, so it covers files the seat gained since.
  */
-export function readDenyRulesBeside(keep: string): string[] {
-  const rules: string[] = []
+export function readDenyRulesBeside(keep: string, alwaysDeny: string[] = []): string[] {
+  const rules: string[] = alwaysDeny.flatMap((path) => [`Read(/${path})`, `Read(/${path}/**)`])
   let dir = '/'
   for (const part of keep.split('/').filter(Boolean)) {
     let entries: string[] = []
@@ -242,6 +260,8 @@ export function readDenyRulesBeside(keep: string): string[] {
     }
     for (const entry of entries) {
       if (entry === part) continue
+      // Rule paths are globs: a name with glob syntax would not deny itself.
+      if (/[*?[\]{}!\\]/u.test(entry)) throw fenceError(`cannot fence ${join(dir, entry)} (glob characters in its name)`)
       const path = join(dir, entry)
       rules.push(`Read(/${path})`, `Read(/${path}/**)`)
     }
@@ -251,37 +271,60 @@ export function readDenyRulesBeside(keep: string): string[] {
   // (e.g. under a shared /tmp) fails closed. Upgrade to a plain allow-only Read
   // sandbox once Claude stops letting a skill's allowed-tools widen allow rules.
   if (rules.length > MAX_READ_DENY_RULES) {
-    throw new BackendError(`hosted skills: ${keep} has too many siblings to fence (${rules.length / 2}); move the seat's CLAUDE_CONFIG_DIR`, 'not_configured')
+    throw fenceError(`${keep} has too many siblings to fence (${rules.length / 2}); move the seat's CLAUDE_CONFIG_DIR`)
   }
-  return rules
+  return [...new Set(rules)]
 }
 
-/** `allowed-tools` entries of one SKILL.md frontmatter (space, comma or YAML-list form). */
-function skillAllowedTools(text: string): string[] {
+const TOOL_ENTRY = /^[A-Za-z0-9_.*-]+(\(.*\))?$/u
+
+/**
+ * `allowed-tools` entries of one frontmatter: an inline value (space, comma or
+ * `[..]` form) or a block list. Any other YAML form, or an entry that does not
+ * look like a tool, throws: the caller fails the turn closed.
+ */
+export function skillAllowedTools(text: string, source = 'skill'): string[] {
   const front = /^---\r?\n([\s\S]*?)\r?\n---/u.exec(text)?.[1]
   if (!front) return []
   const lines = front.split(/\r?\n/u)
   const at = lines.findIndex((line) => /^allowed-tools\s*:/u.test(line))
   if (at < 0) return []
-  let value = lines[at]!.replace(/^allowed-tools\s*:/u, '')
+  const items: string[] = []
+  const inline = lines[at]!.replace(/^allowed-tools\s*:/u, '').trim()
+  if (inline) items.push(inline)
   for (const line of lines.slice(at + 1)) {
-    if (!/^\s+-\s/u.test(line)) break
-    value += ' ' + line.replace(/^\s+-\s/u, '')
+    if (/^\s*-\s/u.test(line)) items.push(line.replace(/^\s*-\s/u, ''))
+    else if (/^\s/u.test(line) && line.trim() && !line.trim().startsWith('#')) {
+      throw fenceError(`${source}: unsupported allowed-tools form`)
+    } else if (line.trim() && !line.trim().startsWith('#')) break
   }
+  if (inline && items.length > 1) throw fenceError(`${source}: unsupported allowed-tools form`)
   // Split on spaces/commas outside parentheses: `Bash(git add *)` is one entry.
   const tools: string[] = []
-  let current = ''
-  let depth = 0
-  for (const char of value.replace(/^\s*\[|\]\s*$/gu, '')) {
-    if (char === '(') depth++
-    if (char === ')') depth = Math.max(0, depth - 1)
-    if (depth === 0 && /[\s,]/u.test(char)) {
-      if (current) tools.push(current)
+  for (const item of items) {
+    let current = ''
+    let depth = 0
+    let prev = ' '
+    const flush = (): void => {
+      const tool = current.replace(/^['"]|['"]$/gu, '')
+      if (tool) tools.push(tool)
       current = ''
-    } else current += char
+    }
+    for (const char of item.replace(/^\s*\[|\]\s*$/gu, '')) {
+      // YAML comment: `#` at the start or after whitespace.
+      if (depth === 0 && char === '#' && /\s/u.test(prev)) break
+      prev = char
+      if (char === '(') depth++
+      if (char === ')') depth = Math.max(0, depth - 1)
+      if (depth === 0 && /[\s,]/u.test(char)) flush()
+      else current += char
+    }
+    flush()
   }
-  if (current) tools.push(current)
-  return tools.map((tool) => tool.replace(/^['"]|['"]$/gu, '')).filter(Boolean)
+  for (const tool of tools) {
+    if (!TOOL_ENTRY.test(tool)) throw fenceError(`${source}: unsupported allowed-tools entry ${JSON.stringify(tool)}`)
+  }
+  return tools
 }
 
 /**
@@ -292,28 +335,42 @@ function skillAllowedTools(text: string): string[] {
  * wildcard only partly is denied whole, which can block allowlisted tools:
  * that fails closed.
  */
-export function skillGrantDenyRules(skillsDir: string, allowlist: string[]): string[] {
+export function skillGrantDenyRules(configDir: string, allowlist: string[]): string[] {
   const covered = (tool: string): boolean => allowlist.some((allowed) => allowed === tool
     || (allowed.endsWith('__*') && !tool.endsWith('*') && tool.startsWith(allowed.slice(0, -1))))
+  const skillsDir = realSkillsDir(configDir)
   const denied = new Set<string>()
-  const walk = (dir: string, depth: number): void => {
-    let entries: import('node:fs').Dirent[] = []
+  const seen = new Set<string>()
+  // Follows symlinks (cycle-guarded): the Skill tool loads linked skills too.
+  const walk = (path: string, depth: number, insideSkills: boolean): void => {
+    let real: string
+    let stat: import('node:fs').Stats
     try {
-      entries = readdirSync(dir, { withFileTypes: true })
+      real = realpathSync(path)
+      stat = statSync(real)
     } catch {
       return
     }
-    for (const entry of entries) {
-      const path = join(dir, entry.name)
-      if (entry.isDirectory() && depth < 6) walk(path, depth + 1)
-      else if (entry.isFile() && entry.name === 'SKILL.md') {
-        for (const tool of skillAllowedTools(readFileSync(path, 'utf8'))) {
-          if (!/^Read(\(|$)/u.test(tool) && !covered(tool)) denied.add(tool)
-        }
+    // Read is allowed under the skills dir: a link out of it would widen that.
+    if (insideSkills && real !== skillsDir && !real.startsWith(`${skillsDir}/`)) {
+      throw fenceError(`${path} links outside the skills dir`)
+    }
+    if (seen.has(real)) return
+    seen.add(real)
+    if (stat.isDirectory()) {
+      if (depth > 10) return
+      for (const name of readdirSync(real)) walk(join(path, name), depth + 1, insideSkills)
+    } else if (stat.isFile() && real.endsWith('.md')) {
+      for (const tool of skillAllowedTools(readFileSync(real, 'utf8'), path)) {
+        if (!/^Read(\(|$)/u.test(tool) && !covered(tool)) denied.add(tool)
       }
     }
   }
-  walk(skillsDir, 0)
+  // Everything the Skill tool can run under `--setting-sources user`: skills,
+  // slash commands and plugin skills/commands.
+  walk(skillsDir, 0, true)
+  walk(join(configDir, 'commands'), 0, false)
+  walk(join(configDir, 'plugins'), 0, false)
   return [...denied]
 }
 
@@ -813,7 +870,8 @@ export class ClaudeBackend implements Backend {
       // Synced claude.ai skills live under the config dir. Only Skill and Read
       // are registered; Read is allowed inside the skills dir (the empty turn
       // cwd covers Claude's own working-dir allowance).
-      const skillsDir = seatSkillsDir()
+      const configDir = seatConfigDir()
+      const skillsDir = realSkillsDir(configDir)
       const allowed = [...this.hostedSafeConnectorTools, 'Skill', `Read(/${skillsDir}/**)`]
       args.push('--allowedTools', allowed.join(','))
       args.push('--tools', 'Skill,Read')
@@ -822,7 +880,12 @@ export class ClaudeBackend implements Backend {
       // allowlist (deny beats a skill's allowed-tools grant).
       args.push('--settings', JSON.stringify({
         disableAllHooks: true,
-        permissions: { deny: [...readDenyRulesBeside(skillsDir), ...skillGrantDenyRules(skillsDir, allowed)] },
+        permissions: {
+          deny: [
+            ...readDenyRulesBeside(skillsDir, SEAT_SECRETS.map((name) => join(configDir, name))),
+            ...skillGrantDenyRules(configDir, allowed),
+          ],
+        },
       }))
     } else if (ambient !== 'full') {
       args.push('--strict-mcp-config')

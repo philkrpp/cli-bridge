@@ -723,7 +723,11 @@ settings layer. Leave them off on an operator's own machine.
   `disableAllHooks` and a `permissions.deny` fence: `Read` on every entry beside the path
   from `/` to the skills dir, rebuilt each turn, plus every tool a seat skill lists in
   `allowed-tools` beyond the bridge allowlist (deny rules beat skill grants; a skill entry
-  that only partly overlaps an allowlisted wildcard is denied whole). Reads
+  that only partly overlaps an allowlisted wildcard is denied whole). The grant scan covers
+  `skills/`, `commands/` and `plugins/` (links followed). The turn fails with
+  `not_configured` instead of running when a frontmatter uses an unknown `allowed-tools`
+  form, a skill links outside the skills dir, or a fenced name contains glob characters.
+  The seat's credential and transcript files are denied even before they exist. Reads
   elsewhere (including `.credentials.json`) are denied; Bash, Edit, Write and web stay off.
   A seat path with more than 1000 siblings along the way fails the turn instead. Under a
   request jail the seat's skills are not mounted, so jailed turns see none.
