@@ -113,6 +113,12 @@ sudo systemctl restart cli-bridge@$USER
 - **OAuth and headless hosts.** If the box has no browser, do `claude
   /login` from a laptop, then rsync `~/.claude` to the host. The token
   is portable across machines as long as the OS type matches.
+- **Account flags see the whole seat.** `BRIDGE_CLAUDE_HOSTED_SKILLS` loads
+  the seat's synced claude.ai skills into hosted-safe turns (Read limited to
+  the skills dir). `BRIDGE_CLAUDE_FULL_ACCOUNT` gives byob turns every
+  claude.ai connector and skill of the logged-in account; only set it when
+  every bearer holder may act as that account. A login swap changes what both
+  flags expose; check `claude mcp list` in the container afterwards.
 
 ## Pi version and retained sessions
 

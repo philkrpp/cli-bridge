@@ -23,6 +23,12 @@ beforeAll(() => {
   mkdirSync(join(root, 'home/node/.codex'), { recursive: true })
   writeFileSync(join(configDir, '.credentials.json'), '{}')
   writeFileSync(join(configDir, 'odd,name(1).txt'), 'x')
+  writeFileSync(join(configDir, 'skills/synced/b/pdf/SKILL.md'), [
+    '---', 'name: pdf', 'allowed-tools: Read Bash(git add *) mcp__claude_ai_Gmail__send_email mcp__claude_ai_Slack__post',
+    '---', 'body'].join('\n'))
+  mkdirSync(join(configDir, 'skills/listy'), { recursive: true })
+  writeFileSync(join(configDir, 'skills/listy/SKILL.md'), [
+    '---', 'name: listy', 'allowed-tools:', '  - mcp__claude_ai_CompLeadly_MCP__compleadly_workflow_delete', '  - Glob', '---'].join('\n'))
   process.env.CLAUDE_CONFIG_DIR = configDir
 })
 afterAll(() => {
@@ -102,6 +108,15 @@ describe('Claude account access argv', () => {
     expect(deny.some((rule) => rule.includes('/skills'))).toBe(false)
   })
 
+  it('denies every tool a seat skill pre-approves beyond the bridge allowlist', () => {
+    const deny = settingsOf(backend({ tools: ['mcp__claude_ai_Slack__*'], skills: true }).buildArgs(req, null, 'hosted-safe')).permissions?.deny ?? []
+    expect(deny).toEqual(expect.arrayContaining([
+      'Bash(git add *)', 'mcp__claude_ai_Gmail__send_email', 'mcp__claude_ai_CompLeadly_MCP__compleadly_workflow_delete', 'Glob',
+    ]))
+    expect(deny).not.toContain('Read')
+    expect(deny).not.toContain('mcp__claude_ai_Slack__post')
+  })
+
   it('keeps hosted-skills turns with request MCP or a session profile strict', () => {
     const b = backend({ tools: connectors, skills: true })
     const withMcp = b.buildArgs(req, null, 'hosted-safe', { configPath: '/tmp/mcp.json', serverNames: ['x'], cleanup() {} } as never)
@@ -172,5 +187,7 @@ describe('Claude hosted skills working directory', () => {
     }
     expect(cwds[0]).toBe(cwds[1])
     expect(entries).toEqual([[], []])
+    // The session dir itself stays: a concurrent turn of the session may run in it.
+    expect(existsSync(cwds[0]!)).toBe(true)
   })
 })

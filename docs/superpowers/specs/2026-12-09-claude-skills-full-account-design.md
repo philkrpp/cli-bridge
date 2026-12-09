@@ -14,7 +14,7 @@ Both are operator opt-ins; with neither flag set the argv is byte-identical to t
 ## Facts (measured 2026-12-09, Claude Code 2.1.332)
 
 - Synced claude.ai skills live under `<CLAUDE_CONFIG_DIR>/skills/synced/<bucket>/` and appear (as `anthropic-skills:<name>`) only when `--setting-sources` contains `user`. `''` / `project,local` load 19 bundled skills only.
-- `--tools ''` removes the `Skill` tool. `--tools Skill,Read` + `--allowedTools 'Skill,Read(<dir>/**)'` + `--permission-mode dontAsk`: Read inside `<dir>` succeeds, Read elsewhere is denied, **except the working directory**, which Claude always allows.
+- `--tools ''` removes the `Skill` tool. `--tools Skill,Read` + `--allowedTools 'Skill,Read(<dir>/**)'` + `--permission-mode dontAsk`: Read inside `<dir>` succeeds, Read elsewhere is denied, **except the working directory**, which Claude always allows, and except what a skill's `allowed-tools` pre-approves (measured: Read outside and a non-allowlisted MCP tool both ran); deny rules beat that grant.
 - Bridge turns without a request `cwd` run in `process.cwd()` = `/app` in the image (bridge source, no secrets). `~/.claude/.credentials.json` holds the seat's OAuth token.
 - On s5/s6 `~/.claude` belongs to the bridge container only: no `CLAUDE.md`, no `settings.json`, no hooks.
 
@@ -37,7 +37,8 @@ Ambient mode = `mode === 'hosted-safe'` and no request MCP and no agent profile 
 | `--allowedTools` | connector list | connector list + `Skill` + `Read(//<configDir>/skills/**)` |
 | permission mode | `dontAsk` | `dontAsk` |
 | disallowed | Bash, Edit, Write, MultiEdit, NotebookEdit, WebFetch, WebSearch | same |
-| cwd | request/process cwd | fresh `mkdtemp` dir, removed after the turn |
+| `--settings` | — | `disableAllHooks` + `permissions.deny`: Read on every entry beside the path `/`→skills dir, and every tool a seat skill pre-approves beyond the allowlist |
+| cwd | request/process cwd | empty dir: `mkdtemp` (removed after the turn) without session; one per session (emptied each turn, kept) with session |
 
 `<configDir>` = `CLAUDE_CONFIG_DIR` of the child env, else `~/.claude`, resolved absolute.
 
@@ -64,7 +65,8 @@ Profile turns (exact or session profile) keep today's isolation (`project,local`
 2. `claudeHostedSkills` on: hosted-safe argv as in the table; byob unaffected (unit test).
 3. `claudeFullAccount` on: byob profile-less argv without strict MCP, with `user,project,local`; profile turn unchanged; hosted-safe unaffected (unit test).
 4. Invalid flag values fail config load with the variable name (unit test).
-5. Hosted skills turn runs in a fresh empty dir that is gone afterwards (unit test with a stub spawner).
+5. Hosted skills turn runs in an empty dir: without session removed afterwards, with session the same dir each turn (unit test with a stub spawner).
+9. A seat skill's `allowed-tools` (Read elsewhere, a non-allowlisted MCP tool) cannot widen a hosted skills turn (unit test + real-CLI probe).
 6. Live s5: a hosted-safe turn reports the cloud skills, can read one skill file, is denied reading `~/.claude/.credentials.json`, `/app/package.json` and running Bash.
 7. Live s5: a byob turn lists claude.ai connectors and cloud skills.
 8. Live s6 after approval: same as 6; HubSpot action smoke (one throw-away run) still completes.
@@ -74,6 +76,7 @@ Profile turns (exact or session profile) keep today's isolation (`project,local`
 - Temp dir creation fails → turn fails with a backend error (no fallback to `/app`).
 - Flag on but no synced skills → turn runs normally with zero cloud skills.
 - Signed-out seat → unchanged (existing subscription-required error).
+- Seat path with more than 1000 siblings along the way → turn fails with `not_configured` (fence cap).
 
 ## Constraints
 

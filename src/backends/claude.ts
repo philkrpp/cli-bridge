@@ -20,7 +20,7 @@
  */
 
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import type { Backend, ChatDelta, ChatRequest, BackendHealth } from './types.js'
@@ -196,13 +196,23 @@ function sanitizeUpstreamErrorDetail(detail: string | undefined): string {
  */
 export const CLAUDE_SETTING_SOURCE_FLAGS = ['--setting-sources', 'project,local'] as const
 
-/** An empty working dir for a skills turn: per session when one is given. */
-function emptySkillsCwd(sessionId: string | undefined): string {
-  if (!sessionId) return mkdtempSync(join(tmpdir(), 'cli-bridge-skills-'))
-  const dir = join(tmpdir(), `cli-bridge-skills-${createHash('sha256').update(sessionId).digest('hex').slice(0, 24)}`)
-  rmSync(dir, { recursive: true, force: true })
-  mkdirSync(dir, { mode: 0o700 })
-  return dir
+/**
+ * An empty working dir for a skills turn. A session keeps one directory:
+ * Claude files transcripts by cwd and `--resume` must find earlier turns. It is
+ * emptied, never removed, because turns of one session are not serialized and
+ * a concurrent turn may be running in it (nothing can write there anyway).
+ */
+function emptySkillsCwd(sessionId: string | undefined): { dir: string; removeAfterTurn: boolean } {
+  try {
+    if (!sessionId) return { dir: mkdtempSync(join(tmpdir(), 'cli-bridge-skills-')), removeAfterTurn: true }
+    // shortcut: one empty dir per session stays in tmpdir until the container restarts; prune by age if sessions grow unbounded.
+    const dir = join(tmpdir(), `cli-bridge-skills-${createHash('sha256').update(sessionId).digest('hex').slice(0, 24)}`)
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    for (const entry of readdirSync(dir)) rmSync(join(dir, entry), { recursive: true, force: true })
+    return { dir, removeAfterTurn: false }
+  } catch (error) {
+    throw new BackendError(`hosted skills: cannot prepare an empty working directory: ${(error as Error).message}`, 'upstream')
+  }
 }
 
 /** The seat's synced claude.ai skills dir, symlinks resolved so permission rules match. */
@@ -211,6 +221,8 @@ function seatSkillsDir(): string {
   return existsSync(dir) ? realpathSync(dir) : dir
 }
 
+const MAX_READ_DENY_RULES = 2000
+
 /**
  * Deny Read on everything beside the path from `/` to `keep`, one directory
  * level at a time. A skill's `allowed-tools` pre-approves tools for its turn
@@ -218,8 +230,6 @@ function seatSkillsDir(): string {
  * rule), but deny rules still win, so this keeps Read inside `keep` whatever a
  * synced skill declares. Built per turn, so it covers files the seat gained since.
  */
-const MAX_READ_DENY_RULES = 2000
-
 export function readDenyRulesBeside(keep: string): string[] {
   const rules: string[] = []
   let dir = '/'
@@ -237,12 +247,74 @@ export function readDenyRulesBeside(keep: string): string[] {
     }
     dir = join(dir, part)
   }
-  // shortcut: one rule pair per sibling; a seat path beside a huge directory
-  // (e.g. under a shared /tmp) fails closed instead of building an unbounded argv.
+  // shortcut: one rule pair per sibling, capped; a seat path beside a huge directory
+  // (e.g. under a shared /tmp) fails closed. Upgrade to a plain allow-only Read
+  // sandbox once Claude stops letting a skill's allowed-tools widen allow rules.
   if (rules.length > MAX_READ_DENY_RULES) {
     throw new BackendError(`hosted skills: ${keep} has too many siblings to fence (${rules.length / 2}); move the seat's CLAUDE_CONFIG_DIR`, 'not_configured')
   }
   return rules
+}
+
+/** `allowed-tools` entries of one SKILL.md frontmatter (space, comma or YAML-list form). */
+function skillAllowedTools(text: string): string[] {
+  const front = /^---\r?\n([\s\S]*?)\r?\n---/u.exec(text)?.[1]
+  if (!front) return []
+  const lines = front.split(/\r?\n/u)
+  const at = lines.findIndex((line) => /^allowed-tools\s*:/u.test(line))
+  if (at < 0) return []
+  let value = lines[at]!.replace(/^allowed-tools\s*:/u, '')
+  for (const line of lines.slice(at + 1)) {
+    if (!/^\s+-\s/u.test(line)) break
+    value += ' ' + line.replace(/^\s+-\s/u, '')
+  }
+  // Split on spaces/commas outside parentheses: `Bash(git add *)` is one entry.
+  const tools: string[] = []
+  let current = ''
+  let depth = 0
+  for (const char of value.replace(/^\s*\[|\]\s*$/gu, '')) {
+    if (char === '(') depth++
+    if (char === ')') depth = Math.max(0, depth - 1)
+    if (depth === 0 && /[\s,]/u.test(char)) {
+      if (current) tools.push(current)
+      current = ''
+    } else current += char
+  }
+  if (current) tools.push(current)
+  return tools.map((tool) => tool.replace(/^['"]|['"]$/gu, '')).filter(Boolean)
+}
+
+/**
+ * Deny every tool a seat skill pre-approves beyond the bridge's own allowlist.
+ * A skill's `allowed-tools` grant otherwise reaches past `dontAsk` (measured
+ * 2026-12-09: a skill ran an MCP tool that was not on `--allowedTools`). Read
+ * entries are left to the Read fence. An entry that overlaps an allowlisted
+ * wildcard only partly is denied whole, which can block allowlisted tools:
+ * that fails closed.
+ */
+export function skillGrantDenyRules(skillsDir: string, allowlist: string[]): string[] {
+  const covered = (tool: string): boolean => allowlist.some((allowed) => allowed === tool
+    || (allowed.endsWith('__*') && !tool.endsWith('*') && tool.startsWith(allowed.slice(0, -1))))
+  const denied = new Set<string>()
+  const walk = (dir: string, depth: number): void => {
+    let entries: import('node:fs').Dirent[] = []
+    try {
+      entries = readdirSync(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      const path = join(dir, entry.name)
+      if (entry.isDirectory() && depth < 6) walk(path, depth + 1)
+      else if (entry.isFile() && entry.name === 'SKILL.md') {
+        for (const tool of skillAllowedTools(readFileSync(path, 'utf8'))) {
+          if (!/^Read(\(|$)/u.test(tool) && !covered(tool)) denied.add(tool)
+        }
+      }
+    }
+  }
+  walk(skillsDir, 0)
+  return [...denied]
 }
 
 export interface ClaudeBackendOptions {
@@ -387,15 +459,15 @@ export class ClaudeBackend implements Backend {
       profilePrompt,
     })
     // Claude always lets Read open the working directory, so a skills turn
-    // runs in an empty one instead of the bridge's own (/app) tree. A session
-    // keeps one directory (emptied per turn): Claude files transcripts by cwd,
-    // and `--resume` must find the earlier turns.
+    // runs in an empty one instead of the bridge's own (/app) tree.
     const skillsCwd = this.ambientAccess(req, session, mode, mcpMaterialized) === 'hosted-skills'
       ? emptySkillsCwd(req.session_id)
       : undefined
-    if (skillsCwd) registerJailReadable(req.jailSpec, skillsCwd)
-    const turnCwd = skillsCwd ?? cwd
-    const removeSkillsCwd = (): void => { if (skillsCwd) rmSync(skillsCwd, { recursive: true, force: true }) }
+    if (skillsCwd) registerJailReadable(req.jailSpec, skillsCwd.dir)
+    const turnCwd = skillsCwd?.dir ?? cwd
+    const removeSkillsCwd = (): void => {
+      if (skillsCwd?.removeAfterTurn) rmSync(skillsCwd.dir, { recursive: true, force: true })
+    }
 
     const childEnv: NodeJS.ProcessEnv = { ...process.env }
     if (this.anthropicBaseUrl) {
@@ -733,24 +805,25 @@ export class ClaudeBackend implements Backend {
     if (mcp) args.push('--mcp-config', mcp.configPath)
     const ambient = this.ambientAccess(req, session, mode, mcp)
     const connectorMode = ambient === 'connectors' || ambient === 'hosted-skills'
-    if (connectorMode) {
-      // Synced claude.ai skills live under the config dir; Read is limited to
-      // them (the empty per-turn cwd covers Claude's own working-dir allowance).
-      const skillsDir = seatSkillsDir()
-      const allowed = ambient === 'hosted-skills'
-        ? [...this.hostedSafeConnectorTools, 'Skill', `Read(/${skillsDir}/**)`]
-        : this.hostedSafeConnectorTools
-      args.push('--allowedTools', allowed.join(','))
+    if (ambient === 'connectors') {
+      args.push('--allowedTools', this.hostedSafeConnectorTools.join(','))
       // Remove native Read/Glob/Grep too, which permission modes auto-allow.
-      args.push('--tools', ambient === 'hosted-skills' ? 'Skill,Read' : '')
-      if (ambient === 'hosted-skills') {
-        // Flag settings outrank the seat's user layer: no hooks, and Read
-        // denied beside the skills dir even when a skill pre-approves Read.
-        args.push('--settings', JSON.stringify({
-          disableAllHooks: true,
-          permissions: { deny: readDenyRulesBeside(skillsDir) },
-        }))
-      }
+      args.push('--tools', '')
+    } else if (ambient === 'hosted-skills') {
+      // Synced claude.ai skills live under the config dir. Only Skill and Read
+      // are registered; Read is allowed inside the skills dir (the empty turn
+      // cwd covers Claude's own working-dir allowance).
+      const skillsDir = seatSkillsDir()
+      const allowed = [...this.hostedSafeConnectorTools, 'Skill', `Read(/${skillsDir}/**)`]
+      args.push('--allowedTools', allowed.join(','))
+      args.push('--tools', 'Skill,Read')
+      // Flag settings outrank the seat's user layer: no hooks, Read denied
+      // beside the skills dir, and no tool a skill pre-approves beyond the
+      // allowlist (deny beats a skill's allowed-tools grant).
+      args.push('--settings', JSON.stringify({
+        disableAllHooks: true,
+        permissions: { deny: [...readDenyRulesBeside(skillsDir), ...skillGrantDenyRules(skillsDir, allowed)] },
+      }))
     } else if (ambient !== 'full') {
       args.push('--strict-mcp-config')
     }
